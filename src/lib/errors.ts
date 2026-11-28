@@ -56,6 +56,32 @@ export class BrowserError extends PipelineTemplateError {}
 
 export class XError extends PipelineTemplateError {}
 
+export class HttpError extends PipelineTemplateError {
+  constructor(
+    code: string,
+    message: string,
+    context: Record<string, unknown> = {},
+    readonly retryable = false,
+    readonly status?: number,
+    options?: { cause?: unknown },
+  ) {
+    super(code, message, context, options);
+  }
+}
+
+export class ProcessError extends PipelineTemplateError {
+  constructor(
+    code: string,
+    message: string,
+    context: Record<string, unknown> = {},
+    readonly exitCode?: number | null,
+    readonly signal?: NodeJS.Signals | null,
+    options?: { cause?: unknown },
+  ) {
+    super(code, message, context, options);
+  }
+}
+
 function serializeCause(cause: unknown): SerializedCause | undefined {
   if (cause === undefined || cause === null) return undefined;
   if (cause instanceof PipelineTemplateError) {

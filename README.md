@@ -1,9 +1,14 @@
 # pipeline-template
 
-A standalone TypeScript template for browser-driven content pipelines. It ships
-one pipeline, `xblog`, which searches x.com, ranks the results with an
-LLM, writes an article, generates a cover image and **saves a draft in the X
-Articles editor**. It never publishes.
+A standalone TypeScript template for content pipelines. It ships two pipelines:
+
+- `xblog`: searches x.com, ranks the results with an LLM, writes an article,
+  generates a cover image and **saves a draft in the X Articles editor**. It
+  never publishes.
+- `xcliserp`: two-step CLI X SERP pipeline that searches X via headless Grok
+  Build (`grok -p ... --output-format json`) and fetches full post/article/thread
+  content through FxTwitter with an ordered fallback chain (`vxtwitter` ->
+  Official `oembed` -> Jina Reader).
 
 The project is self-contained: its own `package.json`, lockfile, `node_modules`,
 Git repository and storage. It does not import anything from a parent project.
@@ -111,23 +116,50 @@ Relative paths are resolved against the **config file's directory** and recorded
 in absolute form in the run manifest. That is why the committed
 `config/xblog.json` uses `../data` and `./llm.json`.
 
+### `config/xcliserp.json`
+
+| Field | Meaning |
+|---|---|
+| `storage.root` | runtime data root |
+| `search.queries` | non-empty, unique X search queries |
+| `search.mode` | `latest` or `top` |
+| `search.tool` | `x_keyword_search` or `x_search` |
+| `search.maxResultsPerQuery` | cap on parsed post candidates per query |
+| `search.excludeSeenPosts` | drop post ids recorded in `history/seen-posts` |
+| `grok.binary` | `grok` executable name (resolved on `PATH`) or path |
+| `grok.model` | optional model id (`null` uses Grok CLI default) |
+| `grok.maxTurns` / `timeoutMs` / `noMemory` | headless Grok execution limits |
+| `grok.customPromptTemplate` | optional template supporting `{{query}}`, `{{mode}}`, `{{tool}}` |
+| `read.endpointMode` | FxTwitter endpoint: `status`, `thread`, or `conversation` |
+| `read.providers` | ordered unique fallback chain (`fxtwitter`, `vxtwitter`, `oembed`, `jina`) |
+| `read.timeoutMs` / `maxRetries` / `retryBaseDelayMs` | HTTP GET retry budget per provider |
+| `read.concurrency` | max concurrent post reads |
+| `read.failOnAllFailed` | fail run when every candidate fails across all providers |
+| `logging.saveRawPayloads` | save raw Grok and provider responses under `artifacts/raw/` |
+
 ## Commands
 
 ```bash
 npm run xblog                 # run with config/xblog.json
 npm run xblog -- --language zh --keywords "MCP,agent memory" --headed
 npm run xblog:login           # headed login, profile mode only
+npm run xcliserp              # run with config/xcliserp.json
+npm run xcliserp -- --query "url:x.com/i/article min_faves:500" --mode latest --endpoint status
 npm run runs -- xblog         # list runs: id, status, failed stage, draft URL
+npm run xcliserp:runs         # list xcliserp runs and read counts
 npm run setup:geckodriver
 npm run typecheck
 npm test
 npm run test:browser          # opt-in real Firefox against local fixtures
 ```
 
-CLI overrides are `--config <path>`, `--language <code>`, `--keywords "a,b"` and
-`--headed`. They are re-validated with the same schema and recorded in
-`run.json.overrides`. An unknown subcommand, pipeline id or flag exits with 2;
-a failed run exits with 1; a config error exits with 2.
+CLI overrides for `xblog` are `--language <code>`, `--keywords "a,b"`, and
+`--headed`. CLI overrides for `xcliserp` are `--query <q>` (repeatable),
+`--mode <latest|top>`, `--endpoint <status|thread|conversation>`, and
+`--max-results <n>`. All overrides use `--config <path>`, are re-validated with
+the same schema, and are recorded in `run.json.overrides`. An unknown subcommand,
+pipeline id or flag exits with 2; a failed run exits with 1; a config error exits
+with 2.
 
 ## Storage layout
 

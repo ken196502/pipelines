@@ -2,29 +2,39 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { launchFirefox } from './lib/browser/firefox.js';
-import { navigateWithRetry } from './lib/browser/navigation.js';
 import { readJsonConfig } from './lib/config/load.js';
 import { ConfigError, PipelineTemplateError, toLogError } from './lib/errors.js';
 import { llmConfigSchema } from './lib/llm/config.js';
 import { JsonlLogger } from './lib/log/jsonl-logger.js';
 import { processCleanup } from './lib/process/cleanup.js';
 import { RunStore } from './lib/storage/run-store.js';
-import { waitForManualLogin } from './module/x/auth.js';
-import { X_BASE_URL } from './module/x/search.js';
-import { getPipeline } from './pipeline/core/registry.js';
+import { getPipeline, listPipelineIds } from './pipeline/core/registry.js';
 import { runPipeline } from './pipeline/core/runner.js';
-import { applyOverrides, resolveConfigPaths, type XblogConfig } from './pipeline/xblog/config.js';
-import { createRealDeps, type XblogDeps } from './pipeline/xblog/deps.js';
+import type { PipelineDefinition } from './pipeline/core/types.js';
+import {
+  applyOverrides as applyXblogOverrides,
+  resolveConfigPaths as resolveXblogPaths,
+  type XblogConfig,
+} from './pipeline/xblog/config.js';
+import type { XblogDeps } from './pipeline/xblog/deps.js';
 import './pipeline/xblog/index.js';
 import type { XblogState } from './pipeline/xblog/stages.js';
+import {
+  applyOverrides as applyXcliserpOverrides,
+  resolveConfigPaths as resolveXcliserpPaths,
+  type XcliserpConfig,
+} from './pipeline/xcliserp/config.js';
+import { createRealDeps as createXcliserpDeps, type XcliserpDeps } from './pipeline/xcliserp/deps.js';
+import './pipeline/xcliserp/index.js';
+import type { XcliserpState } from './pipeline/xcliserp/stages.js';
 
 const USAGE = `Usage:
-  cli run <pipeline> --config <path> [--language <code>] [--keywords "a,b"] [--headed]
-  cli login <pipeline> --config <path>
+  cli run xblog --config <path> [--language <code>] [--keywords "a,b"] [--headed]
+  cli run xcliserp --config <path> [--query <q>]... [--mode <latest|top>] [--endpoint <status|thread|conversation>] [--max-results <n>]
+  cli login xblog --config <path>
   cli runs <pipeline> [--config <path>]
 
-The only pipeline in v1 is "xblog".`;
+Pipelines: ${listPipelineIds().join(', ')}.`;
 
 const EXIT_OK = 0;
 const EXIT_FAILURE = 1;
@@ -37,6 +47,10 @@ interface ParsedCli {
   language?: string;
   keywords?: string;
   headed: boolean;
+  queries?: string[];
+  mode?: string;
+  endpoint?: string;
+  maxResults?: string;
 }
 
 function parseCli(argv: string[]): ParsedCli | string {
@@ -45,6 +59,10 @@ function parseCli(argv: string[]): ParsedCli | string {
     language?: string;
     keywords?: string;
     headed?: boolean;
+    query?: string[];
+    mode?: string;
+    endpoint?: string;
+    'max-results'?: string;
   };
   let positionals: string[];
   try {
@@ -57,6 +75,10 @@ function parseCli(argv: string[]): ParsedCli | string {
         language: { type: 'string' },
         keywords: { type: 'string' },
         headed: { type: 'boolean' },
+        query: { type: 'string', multiple: true },
+        mode: { type: 'string' },
+        endpoint: { type: 'string' },
+        'max-results': { type: 'string' },
       },
     });
     values = parsed.values;
@@ -76,6 +98,10 @@ function parseCli(argv: string[]): ParsedCli | string {
     ...(values.language ? { language: values.language } : {}),
     ...(values.keywords ? { keywords: values.keywords } : {}),
     headed: values.headed === true,
+    ...(values.query && values.query.length > 0 ? { queries: values.query } : {}),
+    ...(values.mode ? { mode: values.mode } : {}),
+    ...(values.endpoint ? { endpoint: values.endpoint } : {}),
+    ...(values['max-results'] ? { maxResults: values['max-results'] } : {}),
   };
 }
 
@@ -90,6 +116,7 @@ function printError(err: unknown): number {
     'url',
     'selector',
     'path',
+    'binary',
     'runDir',
     'attempts',
     'lastStatus',
@@ -111,34 +138,81 @@ function printError(err: unknown): number {
   return err instanceof ConfigError ? EXIT_USAGE : EXIT_FAILURE;
 }
 
+function assertUnsupportedFlags(pipelineId: string, disallowed: Array<[string, boolean]>): void {
+  const active = disallowed.filter(([, present]) => present).map(([flag]) => flag);
+  if (active.length === 0) return;
+  throw new ConfigError(
+    'CONFIG_INVALID',
+    `Flag(s) ${active.join(', ')} are not supported for pipeline "${pipelineId}".`,
+    { pipelineId, flags: active },
+  );
+}
+
 async function loadXblog(configPath: string, cli: ParsedCli): Promise<{ config: XblogConfig; overrides: Record<string, unknown> }> {
+  assertUnsupportedFlags('xblog', [
+    ['--query', cli.queries !== undefined],
+    ['--mode', cli.mode !== undefined],
+    ['--endpoint', cli.endpoint !== undefined],
+    ['--max-results', cli.maxResults !== undefined],
+  ]);
   const definition = getPipeline<XblogConfig, XblogDeps, XblogState>('xblog');
   const raw = await readJsonConfig(configPath, definition.configSchema);
-  const applied = applyOverrides(raw, {
+  const applied = applyXblogOverrides(raw, {
     ...(cli.language ? { language: cli.language } : {}),
     ...(cli.keywords ? { keywords: cli.keywords } : {}),
     ...(cli.headed ? { headed: true } : {}),
   });
-  return { config: resolveConfigPaths(applied.config, dirname(configPath)), overrides: applied.recorded };
+  return { config: resolveXblogPaths(applied.config, dirname(configPath)), overrides: applied.recorded };
 }
 
-async function runCommand(cli: ParsedCli): Promise<number> {
-  if (cli.pipelineId !== 'xblog') {
-    getPipeline(cli.pipelineId);
-    throw new ConfigError('PIPELINE_UNSUPPORTED', `CLI overrides are only implemented for xblog.`, {
-      pipelineId: cli.pipelineId,
+function parsePositiveIntFlag(raw: string, flag: string): number {
+  if (!/^\d+$/.test(raw.trim())) {
+    throw new ConfigError('CONFIG_INVALID', `${flag} must be a positive integer, got ${JSON.stringify(raw)}.`, {
+      flag,
+      value: raw,
     });
   }
-  if (!cli.configPath) {
-    process.stderr.write(`--config is required.\n\n${USAGE}\n`);
-    return EXIT_USAGE;
+  const num = Number(raw);
+  if (!Number.isSafeInteger(num) || num <= 0) {
+    throw new ConfigError('CONFIG_INVALID', `${flag} must be a positive integer, got ${JSON.stringify(raw)}.`, {
+      flag,
+      value: raw,
+    });
   }
-  const configPath = resolve(cli.configPath);
-  const { config, overrides } = await loadXblog(configPath, cli);
-  const llmConfig = await readJsonConfig(config.llm.profilesFile, llmConfigSchema);
-  const definition = getPipeline<XblogConfig, XblogDeps, XblogState>('xblog');
-  const deps = createRealDeps(config, llmConfig);
+  return num;
+}
 
+async function loadXcliserp(
+  configPath: string,
+  cli: ParsedCli,
+): Promise<{ config: XcliserpConfig; overrides: Record<string, unknown> }> {
+  assertUnsupportedFlags('xcliserp', [
+    ['--language', cli.language !== undefined],
+    ['--keywords', cli.keywords !== undefined],
+    ['--headed', cli.headed],
+  ]);
+  const definition = getPipeline<XcliserpConfig, XcliserpDeps, XcliserpState>('xcliserp');
+  const raw = await readJsonConfig(configPath, definition.configSchema);
+  const applied = applyXcliserpOverrides(raw, {
+    ...(cli.queries ? { queries: cli.queries } : {}),
+    ...(cli.mode ? { mode: cli.mode } : {}),
+    ...(cli.endpoint ? { endpointMode: cli.endpoint } : {}),
+    ...(cli.maxResults !== undefined
+      ? { maxResultsPerQuery: parsePositiveIntFlag(cli.maxResults, '--max-results') }
+      : {}),
+  });
+  return { config: resolveXcliserpPaths(applied.config, dirname(configPath)), overrides: applied.recorded };
+}
+
+async function executeWithCleanup<C, D, S>(params: {
+  definition: PipelineDefinition<C, D, S>;
+  configPath: string;
+  config: C;
+  overrides: Record<string, unknown>;
+  deps: D;
+  storageRoot: string;
+  saveLlmTranscripts?: boolean;
+}): Promise<number> {
   let activeRun: RunStore | undefined;
   processCleanup.install({
     onInterrupt: async (signal) => {
@@ -155,14 +229,14 @@ async function runCommand(cli: ParsedCli): Promise<number> {
 
   try {
     const outcome = await runPipeline({
-      definition,
-      configPath,
-      config,
-      overrides,
-      deps,
-      storageRoot: config.storage.root,
+      definition: params.definition,
+      configPath: params.configPath,
+      config: params.config,
+      overrides: params.overrides,
+      deps: params.deps,
+      storageRoot: params.storageRoot,
       mirror: true,
-      saveLlmTranscripts: config.logging.saveLlmTranscripts,
+      saveLlmTranscripts: params.saveLlmTranscripts ?? false,
       onRunCreated: (run) => {
         activeRun = run;
       },
@@ -174,6 +248,48 @@ async function runCommand(cli: ParsedCli): Promise<number> {
     activeRun = undefined;
     processCleanup.uninstall();
   }
+}
+
+async function runCommand(cli: ParsedCli): Promise<number> {
+  getPipeline(cli.pipelineId);
+  if (!cli.configPath) {
+    process.stderr.write(`--config is required.\n\n${USAGE}\n`);
+    return EXIT_USAGE;
+  }
+  const configPath = resolve(cli.configPath);
+
+  if (cli.pipelineId === 'xblog') {
+    const { config, overrides } = await loadXblog(configPath, cli);
+    const llmConfig = await readJsonConfig(config.llm.profilesFile, llmConfigSchema);
+    const { createRealDeps } = await import('./pipeline/xblog/deps.js');
+    const definition = getPipeline<XblogConfig, XblogDeps, XblogState>('xblog');
+    return executeWithCleanup({
+      definition,
+      configPath,
+      config,
+      overrides,
+      deps: createRealDeps(config, llmConfig),
+      storageRoot: config.storage.root,
+      saveLlmTranscripts: config.logging.saveLlmTranscripts,
+    });
+  }
+
+  if (cli.pipelineId === 'xcliserp') {
+    const { config, overrides } = await loadXcliserp(configPath, cli);
+    const definition = getPipeline<XcliserpConfig, XcliserpDeps, XcliserpState>('xcliserp');
+    return executeWithCleanup({
+      definition,
+      configPath,
+      config,
+      overrides,
+      deps: createXcliserpDeps(config),
+      storageRoot: config.storage.root,
+    });
+  }
+
+  throw new ConfigError('PIPELINE_UNSUPPORTED', `CLI runner is not wired for pipeline "${cli.pipelineId}".`, {
+    pipelineId: cli.pipelineId,
+  });
 }
 
 async function loginCommand(cli: ParsedCli): Promise<number> {
@@ -197,6 +313,13 @@ async function loginCommand(cli: ParsedCli): Promise<number> {
   if (!config.auth.profileDir) {
     throw new ConfigError('CONFIG_INVALID', 'auth.profileDir is required in profile mode.', {});
   }
+
+  const [{ launchFirefox }, { navigateWithRetry }, { waitForManualLogin }, { X_BASE_URL }] = await Promise.all([
+    import('./lib/browser/firefox.js'),
+    import('./lib/browser/navigation.js'),
+    import('./module/x/auth.js'),
+    import('./module/x/search.js'),
+  ]);
 
   const logger = new JsonlLogger({
     file: join(config.storage.root, 'logs', `login-${Date.now()}.jsonl`),
@@ -238,13 +361,27 @@ async function loginCommand(cli: ParsedCli): Promise<number> {
   }
 }
 
-async function runsCommand(cli: ParsedCli): Promise<number> {
-  const configPath = cli.configPath ? resolve(cli.configPath) : undefined;
-  let storageRoot = join(process.cwd(), 'data');
-  if (configPath) {
-    const { config } = await loadXblog(configPath, cli);
-    storageRoot = config.storage.root;
+async function resolveStorageRoot(pipelineId: string, configPath: string): Promise<string> {
+  if (pipelineId === 'xblog') {
+    const raw = await readJsonConfig(configPath, getPipeline<XblogConfig, XblogDeps, XblogState>('xblog').configSchema);
+    return resolveXblogPaths(raw, dirname(configPath)).storage.root;
   }
+  if (pipelineId === 'xcliserp') {
+    const raw = await readJsonConfig(
+      configPath,
+      getPipeline<XcliserpConfig, XcliserpDeps, XcliserpState>('xcliserp').configSchema,
+    );
+    return resolveXcliserpPaths(raw, dirname(configPath)).storage.root;
+  }
+  throw new ConfigError('PIPELINE_UNSUPPORTED', `Cannot resolve storage root for pipeline "${pipelineId}".`, {
+    pipelineId,
+  });
+}
+
+async function runsCommand(cli: ParsedCli): Promise<number> {
+  getPipeline(cli.pipelineId);
+  const configPath = cli.configPath ? resolve(cli.configPath) : undefined;
+  const storageRoot = configPath ? await resolveStorageRoot(cli.pipelineId, configPath) : join(process.cwd(), 'data');
   const runsDir = join(storageRoot, 'pipelines', cli.pipelineId, 'runs');
 
   let ids: string[];
@@ -268,12 +405,15 @@ async function runsCommand(cli: ParsedCli): Promise<number> {
       const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
         status?: string;
         stages?: Array<{ id: string; status: string }>;
-        result?: { draftUrl?: string | null };
+        result?: { draftUrl?: string | null; readCount?: number; candidatesCount?: number };
       };
       const failed = manifest.stages?.find((stage) => stage.status === 'failed');
-      const draft = manifest.result?.draftUrl ?? '-';
+      const summary =
+        manifest.result?.readCount !== undefined
+          ? `read=${manifest.result.readCount}/${manifest.result.candidatesCount ?? 0}`
+          : `draft=${manifest.result?.draftUrl ?? '-'}`;
       process.stdout.write(
-        `${id}\t${manifest.status ?? 'unknown'}\tfailed=${failed ? `${failed.id} (${failed.status})` : '-'}\tdraft=${draft}\n`,
+        `${id}\t${manifest.status ?? 'unknown'}\tfailed=${failed ? `${failed.id} (${failed.status})` : '-'}\t${summary}\n`,
       );
     } catch (err) {
       process.stderr.write(`${id}\tunreadable run.json: ${err instanceof Error ? err.message : String(err)}\n`);

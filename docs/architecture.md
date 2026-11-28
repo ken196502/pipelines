@@ -70,10 +70,14 @@ the run directory and evidence paths.
 | `X_PUBLISH_FORBIDDEN` | module | a click looked like publish | never bypass; fix the selector/purpose |
 | `XBLOG_NO_CANDIDATES` | pipeline | no new posts found | broaden keywords |
 | `XBLOG_NO_RELEVANT_SOURCES` | pipeline | nothing reached `minScore` | lower the threshold or change keywords |
+| `XCLISERP_NO_CANDIDATES` | pipeline | Grok search found no matching posts | broaden query or disable `excludeSeenPosts` |
+| `XCLISERP_ALL_READS_FAILED` | pipeline | every candidate failed across all reader providers | inspect provider attempts in `posts.json` |
+| `GROK_SEARCH_FAILED` / `GROK_INVALID_OUTPUT` | module | `grok` CLI failed or returned invalid JSON | verify `grok` auth and `--output-format json` |
+| `X_POST_READ_FAILED` | module | all configured fallback providers failed for a post | check network or provider availability |
 | `ARTICLE_LANGUAGE_MISMATCH` | module | text does not match the configured language | re-run or change `language` |
 | `ARTICLE_SOURCE_IDS_INVALID` | module | model cited unknown/duplicate ids | re-run |
 | `PREMIUM_MARKERS_EMPTY` | module | empty marker list | configure `premium.markers` |
-| `PIPELINE_UNKNOWN` | pipeline | unknown pipeline id | use `xblog` |
+| `PIPELINE_UNKNOWN` | pipeline | unknown pipeline id | use `xblog` or `xcliserp` |
 | `RUN_INTERRUPTED` | pipeline | SIGINT/SIGTERM during a run | re-run |
 | `UNEXPECTED_ERROR` | pipeline | a non-typed error escaped | read the stack in `run.json` |
 
